@@ -1,0 +1,8 @@
+.DS_Store
+# built files are attached to the releases
+*.zip
+*.dll
+*.lib
+*.pdb
+# texts and pictures for the Steam guide
+steam-guide/
