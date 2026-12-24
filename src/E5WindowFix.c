@@ -80,7 +80,7 @@ static BOOL WINAPI hPos(HWND w,HWND a,int x,int y,int cx,int cy,UINT f){
 #define D3DPT_TRIANGLELIST_ 4
 #define D3DPT_TRIANGLESTRIP_ 5
 #define NFN (int)(sizeof e5fn/sizeof e5fn[0])
-static int fastmath=-1,fastdraw=-1;
+static int fastmath=-1,fastdraw=-1,otherd3d;
 /* The game draws every sprite of a list with its own DrawPrimitiveUP. Nothing changes between them, so the
    whole list goes in one call: on a Mac each call makes the game wait for the drawing thread. */
 typedef HRESULT (WINAPI *DrawUP_t)(void*,DWORD,UINT,const void*,UINT);
@@ -115,54 +115,138 @@ static void speedup(void){ static HANDLE th[256]; const DWORD *q=(const DWORD*)E
   VirtualProtect((void*)E5TEXT,E5TEXTLEN,PAGE_EXECUTE_READ,&o); FlushInstructionCache(GetCurrentProcess(),(void*)E5TEXT,E5TEXTLEN);
   lg("fast calculations: %s, sprites %s, %d of %d functions, %d KB, x87 control %x, %d ms\r\n",done?"on":"NOT installed",fastdraw?"in one call":"as before",jn,NFN,(int)((DWORD)jout-(DWORD)mem)/1024,cw,(int)(GetTickCount()-t0)); }
 
-/* ---- Direct3D: settings of the picture and an optional frame counter ---- */
+/* ---- Direct3D: drawing without waiting, settings of the picture and an optional frame counter ---- */
 static int hook(void **slot,void *fn,void **old){ DWORD o; if(*slot==fn)return 1; if(!VirtualProtect(slot,4,PAGE_EXECUTE_READWRITE,&o))return 0;
   *old=*slot; *slot=fn; VirtualProtect(slot,4,o,&o); return 1; }
-#ifdef PROFILE
-/* test builds only: while the picture is slow, notes every few ms what the game thread is doing */
-static HANDLE mainth; static volatile LONG slow; static volatile DWORD lastp; static DWORD inpresent;
-static DWORD WINAPI prof(LPVOID x){ static char o[70000]; static DWORD st[256]; char p[MAX_PATH]; HANDLE f; DWORD n,a; int i=0,len=0,k,c; CONTEXT ct; SIZE_T g; MEMORY_BASIC_INFORMATION mb; (void)x;
-  lstrcpyA(p,dir); lstrcatA(p,"E5Profile.txt"); f=CreateFileA(p,GENERIC_WRITE,FILE_SHARE_READ,NULL,CREATE_ALWAYS,0,NULL); if(f==INVALID_HANDLE_VALUE)return 0;
-  for(a=0x10000;a<0x7fff0000;){ if(!VirtualQuery((void*)a,&mb,sizeof mb))break; if(mb.Type==MEM_IMAGE&&mb.AllocationBase==mb.BaseAddress){ char m[MAX_PATH]; IMAGE_NT_HEADERS *h=(IMAGE_NT_HEADERS*)(a+((IMAGE_DOS_HEADER*)a)->e_lfanew); int q=(int)GetModuleFileNameA((HMODULE)a,m,MAX_PATH); if(q){ while(q&&m[q-1]!='\\')q--; len+=wsprintfA(o+len,"M %08x %08x %s\r\n",a,h->OptionalHeader.SizeOfImage,m+q); } } a=(DWORD)mb.BaseAddress+mb.RegionSize; }
-  for(k=0;k<jn;k++){ len+=wsprintfA(o+len,"J %08x %08x\r\n",(DWORD)jf[k].from,(DWORD)(jf[k].fast?jf[k].fast:jf[k].norm)); if(len>60000){ WriteFile(f,o,(DWORD)len,&n,NULL); len=0; } }
-  while(i<9000){ Sleep(4); if(slow&&GetTickCount()-lastp<1500){ ct.ContextFlags=CONTEXT_CONTROL; g=0; if(SuspendThread(mainth)==(DWORD)-1)break; k=GetThreadContext(mainth,&ct); if(k)ReadProcessMemory(GetCurrentProcess(),(void*)ct.Esp,st,sizeof st,&g); ResumeThread(mainth);
-      if(k){ len+=wsprintfA(o+len,"S %08x",ct.Eip); for(k=c=0;k<(int)(g/4)&&c<6;k++)if(st[k]>=0x401000&&st[k]<0x6ed000){len+=wsprintfA(o+len," %08x",st[k]);c++;} o[len++]='\r'; o[len++]='\n'; i++; } }
-    if(len>60000||(len&&i&&i%500==0)){ WriteFile(f,o,(DWORD)len,&n,NULL); len=0; } }
-  WriteFile(f,o,(DWORD)len,&n,NULL); CloseHandle(f); return 0; }
+#define VC(o,n,T) ((HRESULT(WINAPI*)T)(*(void***)(o))[n])
+/* On a Mac Wine draws with OpenGL 4.1, where it cannot give out memory of a buffer that is still in use. Every Lock, every
+   DrawPrimitiveUP and every draw from a D3DPOOL_SYSTEMMEM buffer stops the game until Wine's drawing thread has done all the
+   work so far, hundreds of times per frame, so the two threads take turns instead of running together. Three changes:
+   - buffers the game asks for in SYSTEMMEM (all models) are created as MANAGED: the data is sent once, not at every draw;
+   - a DISCARD lock of a dynamic buffer and DrawPrimitiveUP get the next buffer of a ring. These are SYSTEMMEM buffers whose memory
+     address is known, so nothing is locked; Wine copies the data in its own thread when it gets there. Wine lets the game be
+     at most 3 frames ahead, a buffer is used again after 4;
+   - a READONLY lock of a MANAGED buffer returns the address of the copy in memory, which never moves. */
+typedef struct INST_ { void *vb; BYTE *p; DWORD used; struct INST_ *next; } INST;
+typedef struct { void *vb; DWORD size,mem; INST *cur; int keep; } DYN; /* keep: DISCARD does not lose the old contents */
+typedef HRESULT (WINAPI *Lock_t)(void*,UINT,UINT,BYTE**,DWORD); typedef HRESULT (WINAPI *Unlock_t)(void*); typedef HRESULT (WINAPI *CreateB_t)(void*,UINT,DWORD,DWORD,DWORD,void**);
+typedef HRESULT (WINAPI *Stream_t)(void*,UINT,void*,UINT); typedef HRESULT (WINAPI *DrawIdx_t)(void*,DWORD,UINT,UINT,UINT,UINT);
+static Lock_t rVLock,rILock; static Unlock_t rVUnlock,rIUnlock,rVRelease; static CreateB_t rCreateVB,rCreateIB; static Stream_t rStream; static DrawIdx_t rDrawIdx; static DrawUP_t rDrawUP;
+#define DYNMAX 128
+static DYN dyn[DYNMAX],ups[3]={{0,2048,0,0,0},{0,16384,0,0,0},{0,81920,0,0,0}}; static DWORD dynall; static BYTE dynat[4096]; static struct { void *o; int n; } disc[1024]; static int ndyn,smooth; static DWORD frameno; static void *sdev,*bvb; static UINT bstride; /* bvb: the game's own buffer at stream 0 */
+static struct { void *o; BYTE *p; int open; } ro[4096];
+#define AT(o) (((DWORD)(o)>>4^(DWORD)(o)>>16)&4095)
+#define RO(o) (&ro[AT(o)])
+#ifndef FRAMELAG
+#define FRAMELAG 4 /* Wine lets the game be 3 frames ahead */
 #endif
-/* ---- ShowFps=1: counter in the corner. Drawn with GDI into a picture twice a second and copied into every frame with one call ---- */
-#define OW 370
-#define OH 116
+#define DYNMEM 0x1800000u /* at most 24 MB for one buffer of the game, 96 MB for all */
+#define DYNALL 0x6000000u
+static void cpy(void *d,const void *s,DWORD n){ DWORD k=n>>2; __asm__ volatile("rep movsl":"+D"(d),"+S"(s),"+c"(k)::"memory"); k=n&3; __asm__ volatile("rep movsb":"+D"(d),"+S"(s),"+c"(k)::"memory"); }
+static DYN *finddyn(const void *vb){ int i=vb?dynat[AT(vb)]:0; if(!i)return NULL; if(dyn[i-1].vb==vb)return &dyn[i-1]; for(i=0;i<ndyn;i++)if(dyn[i].vb==vb)return &dyn[i]; return NULL; }
+static INST *newinst(DWORD size){ INST *k=HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof *k); if(!k)return NULL;
+  if(SUCCEEDED(rCreateVB(sdev,size,0,0,2,&k->vb))){ if(SUCCEEDED(rVLock(k->vb,0,0,&k->p,0))&&k->p){ rVUnlock(k->vb); return k; } VC(k->vb,2,(void*))(k->vb); } HeapFree(GetProcessHeap(),0,k); return NULL; }
+/* the next buffer of the ring that Wine has finished with; the ring grows as needed */
+static INST *turn(DYN *y){ INST *n=y->cur?y->cur->next:NULL,*k; if(y->cur)y->cur->used=frameno;
+  if(!n||frameno-n->used<FRAMELAG){ k=y->mem<DYNMEM&&dynall<DYNALL?newinst(y->size):NULL; if(k){ y->mem+=y->size; dynall+=y->size; if(n){ k->next=n; y->cur->next=k; } else k->next=k; n=k; }
+    else if(n){ BYTE *p; if(SUCCEEDED(rVLock(n->vb,0,0,&p,0)))rVUnlock(n->vb); } } /* no memory left: wait, as without the ring */
+  if(n){ n->used=frameno; y->cur=n; } return n; }
+static void drop(DYN *y){ INST *k=y->cur,*n; if(k)do{ n=k->next; VC(k->vb,2,(void*))(k->vb); HeapFree(GetProcessHeap(),0,k); k=n; }while(k!=y->cur); y->cur=NULL; dynall-=y->mem; y->mem=0; }
+/* Dynamic buffers, and also the meshes of moving characters: those are ordinary buffers that the game fills again and again with
+   DISCARD, which has no meaning for them, so the old contents are kept. The third such lock tells them from meshes filled once. */
+static DYN *adddyn(void *vb){ DWORD ds[6]; DYN *y=NULL; BYTE *q; int i,keep; if(FAILED(VC(vb,13,(void*,DWORD*))(vb,ds))||!ds[4]||ds[4]>0x100000)return NULL; /* D3DVERTEXBUFFER_DESC: 2 usage 3 pool 4 size */
+  keep=ds[3]==1; if(!keep&&(!(ds[2]&0x200)||ds[3]!=0))return NULL;
+  if(keep){ i=AT(vb)&1023; if(disc[i].o!=vb){ disc[i].o=vb; disc[i].n=0; } if(++disc[i].n<3||(RO(vb)->o==vb&&RO(vb)->open))return NULL; }
+  for(i=0;i<ndyn&&!y;i++)if(!dyn[i].vb&&dyn[i].size==ds[4])y=&dyn[i]; /* the ring of a released buffer of the same size */
+  for(i=0;i<ndyn&&!y;i++)if(!dyn[i].vb&&!dyn[i].cur)y=&dyn[i];
+  if(!y&&ndyn<DYNMAX)y=&dyn[ndyn++]; for(i=0;i<ndyn&&!y;i++)if(!dyn[i].vb){ y=&dyn[i]; drop(y); } if(!y)return NULL;
+  y->size=ds[4]; if(!turn(y))return NULL; if(keep){ if(FAILED(rVLock(vb,0,0,&q,0x10)))return NULL; cpy(y->cur->p,q,y->size); rVUnlock(vb); }
+  y->keep=keep; y->vb=vb; dynat[AT(vb)]=(BYTE)(y-dyn+1); return y; }
+/* the game released a buffer, or a new one got the address of an old one */
+static void forget(void *o){ DYN *y=finddyn(o); if(RO(o)->o==o)RO(o)->o=NULL; if(o==bvb)bvb=NULL; if(disc[AT(o)&1023].o==o)disc[AT(o)&1023].o=NULL;
+  if(y){ y->vb=NULL; if(y->keep)drop(y); } }
+static int rolock(void *t,UINT o,BYTE **p,int vb){ DWORD ds[6]; BYTE *q; if(RO(t)->o!=t){ if(RO(t)->open||FAILED(VC(t,13,(void*,DWORD*))(t,ds))||ds[3]!=1)return 0;
+    if(FAILED((vb?rVLock:rILock)(t,0,0,&q,0x10))||!q)return 0; (vb?rVUnlock:rIUnlock)(t); RO(t)->o=t; RO(t)->p=q; } RO(t)->open++; *p=RO(t)->p+o; return 1; }
+static HRESULT WINAPI hVLock(void *t,UINT o,UINT n,BYTE **p,DWORD f){ DYN *y=finddyn(t); INST *k,*a; if(!y&&(f&0x2000))y=adddyn(t);
+  if(!y)return p&&(f&0x10)&&rolock(t,o,p,1)?0:rVLock(t,o,n,p,f);
+  k=a=y->cur; if((f&0x2000)&&!y->keep)k=turn(y); else if(!(f&(y->keep?0x10:0x1010))){ k=turn(y); if(k!=a)cpy(k->p,a->p,y->size); } /* DISCARD: new buffer. NOOVERWRITE, READONLY: the same one. Otherwise a new one with the old contents */
+  if(t==bvb)rStream(sdev,0,k->vb,bstride); *p=k->p+o; return 0; }
+static HRESULT WINAPI hVUnlock(void *t){ if(finddyn(t))return 0; if(RO(t)->o==t&&RO(t)->open){ RO(t)->open--; return 0; } return rVUnlock(t); }
+static HRESULT WINAPI hVRelease(void *t){ HRESULT r=rVRelease(t); if(!r)forget(t); return r; }
+static HRESULT WINAPI hILock(void *t,UINT o,UINT n,BYTE **p,DWORD f){ return p&&(f&0x10)&&rolock(t,o,p,0)?0:rILock(t,o,n,p,f); }
+static HRESULT WINAPI hIUnlock(void *t){ if(RO(t)->o==t&&RO(t)->open){ RO(t)->open--; return 0; } return rIUnlock(t); }
+static HRESULT WINAPI hCreateVB(void *d,UINT n,DWORD u,DWORD fvf,DWORD pool,void **o){ HRESULT r=rCreateVB(d,n,u,fvf,pool==2?1:pool,o); if(SUCCEEDED(r)&&o)forget(*o); return r; }
+static HRESULT WINAPI hCreateIB(void *d,UINT n,DWORD u,DWORD fmt,DWORD pool,void **o){ HRESULT r=rCreateIB(d,n,u,fmt,pool==2?1:pool,o); if(SUCCEEDED(r)&&o)forget(*o); return r; }
+static HRESULT WINAPI hStream(void *d,UINT s,void *vb,UINT st){ DYN *y=finddyn(vb); if(!s){ bvb=vb; bstride=st; } return rStream(d,s,y?y->cur->vb:vb,st); }
+/* Wine copies the vertices named in the call; the game's figures are not to be trusted, so all of them */
+static HRESULT WINAPI hDrawIdx(void *d,DWORD t,UINT min,UINT n,UINT start,UINT cnt){ DYN *y=finddyn(bvb); if(y&&bstride){ min=0; n=y->size/bstride; } return rDrawIdx(d,t,min,n,start,cnt); }
+static HRESULT WINAPI hDrawUP(void *d,DWORD t,UINT n,const void *v,UINT st){ static const BYTE m[7]={0,1,2,1,3,1,1},a[7]={0,0,0,1,0,2,2}; DWORD by; int c; INST *k; HRESULT r;
+  if(t<1||t>6||!n||!st||!v)return rDrawUP(d,t,n,v,st); by=(n*m[t]+a[t])*st; for(c=0;c<3&&by>ups[c].size;c++); if(c==3||!(k=turn(&ups[c])))return rDrawUP(d,t,n,v,st);
+  cpy(k->p,v,by); rStream(d,0,k->vb,st); r=VC(d,70,(void*,DWORD,UINT,UINT))(d,t,0,n); rStream(d,0,NULL,0); bvb=NULL; return r; }
+/* After every OpenGL call Wine's Direct3D asks for errors, only to print them: up to 18% of the time of its thread. It asks while the
+   message channel "d3d" is on, so the channel is switched off in memory, unless someone is tracing it. */
+static void quiet(void){ BYTE *b=(BYTE*)GetModuleHandleA("wined3d.dll"),*p,*e; BYTE (*flags)(void*)=(BYTE(*)(void*))(void*)GetProcAddress(GetModuleHandleA("ntdll.dll"),"__wine_dbg_get_channel_flags"); IMAGE_NT_HEADERS *h; IMAGE_SECTION_HEADER *sc; int i,k,n=0;
+  if(b&&flags){ h=(IMAGE_NT_HEADERS*)(b+((IMAGE_DOS_HEADER*)b)->e_lfanew); sc=IMAGE_FIRST_SECTION(h); for(i=0;i<h->FileHeader.NumberOfSections;i++)if(*(DWORD*)sc[i].Name==0x7461642eu) /* ".data" */
+    for(p=b+sc[i].VirtualAddress,e=p+sc[i].Misc.VirtualSize;p+16<=e;p+=8)if(p[1]=='d'&&p[2]=='3'&&p[3]=='d'){ for(k=4;k<16&&!p[k];k++); if(k==16&&!(flags(p)&12)){ p[0]=0; n++; } } }
+  lg("OpenGL error checks: %s\r\n",n?"off":"left as they are"); }
+static void smoothon(void *d){ void *vb=NULL,*ib=NULL,**v=*(void***)d; if(smooth||!fastdraw)return; sdev=d;
+  if(SUCCEEDED(VC(d,23,(void*,UINT,DWORD,DWORD,DWORD,void**))(d,64,0,0,1,&vb))&&SUCCEEDED(VC(d,24,(void*,UINT,DWORD,DWORD,DWORD,void**))(d,64,0,101,1,&ib))){ void **a=*(void***)vb,**b=*(void***)ib;
+    smooth=hook(&a[2],(void*)hVRelease,(void**)&rVRelease)&hook(&a[11],(void*)hVLock,(void**)&rVLock)&hook(&a[12],(void*)hVUnlock,(void**)&rVUnlock)&hook(&b[11],(void*)hILock,(void**)&rILock)&hook(&b[12],(void*)hIUnlock,(void**)&rIUnlock)
+      &hook(&v[83],(void*)hStream,(void**)&rStream)&hook(&v[71],(void*)hDrawIdx,(void**)&rDrawIdx)&hook(&v[72],(void*)hDrawUP,(void**)&rDrawUP)&hook(&v[23],(void*)hCreateVB,(void**)&rCreateVB)&hook(&v[24],(void*)hCreateIB,(void**)&rCreateIB); }
+  if(vb)VC(vb,2,(void*))(vb); if(ib)VC(ib,2,(void*))(ib); lg("drawing without waiting: %s\r\n",smooth?"on":"NOT installed"); quiet(); }
+/* ---- ShowFps=1: one line at the bottom, between the pockets and the movement panel. Twice a second GDI draws the text into a small
+   texture with a transparent background; every frame shows that texture as one rectangle and puts the game's settings back ---- */
+#define OW 1024
+#define OH 64
+#define OPACITY 85 /* percent */
 typedef struct { DWORD cb,faults; SIZE_T v[8]; } MEMC; /* v[1] = working set */
-static int showfps; static void *osd; static HDC odc; static DWORD *obits;
+static int showfps,ox,oy,ow,oh; static void *osd,*ovb; static HDC odc; static DWORD *obits,ovp[6];
+static const char *const owide[]={"FPS 000","  1% low 000","   000.0 ms","  max 000.0","   CPU 0.0","   RAM 0000 MB"}; static int ocol[7];
 static DWORD WINAPI qpc(void){ LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.LowPart; }
-static void osdtext(int y,const char *f,...){ char b[128]; va_list v; int n; va_start(v,f); n=wvsprintfA(b,f,v); va_end(v); TextOutA(odc,10,y,b,n); }
-static int osdinit(void *d,void *bb){ DWORD ds[8]; BITMAPINFO bi; HBITMAP bm; void **v=*(void***)bb;
-  if(FAILED(((HRESULT(WINAPI*)(void*,DWORD*))v[8])(bb,ds))||(ds[0]!=21&&ds[0]!=22)||ds[6]<OW+16||ds[7]<OH+16)return 0; /* D3DSURFACE_DESC8: 0 format 6 width 7 height */
-  if(FAILED(((HRESULT(WINAPI*)(void*,UINT,UINT,DWORD,void**))(*(void***)d)[27])(d,OW,OH,ds[0],&osd)))return 0;
-  memset(&bi,0,sizeof bi); bi.bmiHeader.biSize=sizeof bi.bmiHeader; bi.bmiHeader.biWidth=OW; bi.bmiHeader.biHeight=-OH; bi.bmiHeader.biPlanes=1; bi.bmiHeader.biBitCount=32;
-  odc=CreateCompatibleDC(NULL); bm=CreateDIBSection(odc,&bi,DIB_RGB_COLORS,(void**)&obits,NULL,0); if(!odc||!bm)return 0; SelectObject(odc,bm);
-  SelectObject(odc,CreateFontA(-20,0,0,0,FW_BOLD,0,0,0,DEFAULT_CHARSET,0,0,ANTIALIASED_QUALITY,0,"Tahoma")); SetBkMode(odc,TRANSPARENT); return 1; }
-static void osddraw(int fps,int low,int avg,int worst){ static DWORD cpu0,t0; static BOOL (WINAPI *mem)(HANDLE,MEMC*,DWORD); static int asked; FILETIME a,b,k,u; MEMC m; RECT r; DWORD c,t; int load=0,y; DWORD lr[2];
+static void osdtext(int c,const char *f,...){ char b[128]; va_list v; int n; va_start(v,f); n=wvsprintfA(b,f,v); va_end(v); TextOutA(odc,ocol[c],1,b,n); }
+static int osdinit(void *d,void *bb){ DWORD ds[8]; BITMAPINFO bi; HBITMAP bm; SIZE z; int k,px,w,h;
+  if(FAILED(VC(bb,8,(void*,DWORD*))(bb,ds)))return 0; w=(int)ds[6]; h=(int)ds[7]; /* D3DSURFACE_DESC8: 0 format 6 width 7 height */
+  if(!odc){ memset(&bi,0,sizeof bi); bi.bmiHeader.biSize=sizeof bi.bmiHeader; bi.bmiHeader.biWidth=OW; bi.bmiHeader.biHeight=-OH; bi.bmiHeader.biPlanes=1; bi.bmiHeader.biBitCount=32;
+    odc=CreateCompatibleDC(NULL); bm=CreateDIBSection(odc,&bi,DIB_RGB_COLORS,(void**)&obits,NULL,0); if(!odc||!bm)return 0; SelectObject(odc,bm);
+    px=h*13/1080; if(px<12)px=12; if(px>28)px=28; SelectObject(odc,CreateFontA(-px,0,0,0,FW_BOLD,0,0,0,DEFAULT_CHARSET,0,0,ANTIALIASED_QUALITY,0,"Tahoma")); SetBkMode(odc,TRANSPARENT); SetTextColor(odc,RGB(255,255,255));
+    for(ocol[0]=2,k=0;k<6;k++){ z.cx=z.cy=0; GetTextExtentPoint32A(odc,owide[k],lstrlenA(owide[k]),&z); ocol[k+1]=ocol[k]+z.cx; } /* fixed columns, the line does not jump when a number changes */
+    ow=ocol[6]+2; oh=z.cy+2; if(ow>OW)ow=OW; if(oh>OH)oh=OH; }
+  ox=w-h*312/1080-ow; if(ox<0)ox=0; oy=h-oh; ovp[0]=ovp[1]=ovp[4]=0; ovp[2]=(DWORD)w; ovp[3]=(DWORD)h; ovp[5]=0x3f800000;
+  { float *q; if(FAILED(VC(d,23,(void*,UINT,DWORD,DWORD,DWORD,void**))(d,96,0,0x104,1,&ovb))||FAILED(VC(ovb,11,(void*,UINT,UINT,void**,DWORD))(ovb,0,0,(void**)&q,0)))return 0; /* managed */
+    for(k=0;k<4;k++,q+=6){ int r=k&1,b=k>>1; q[0]=(float)(ox+r*ow)-0.5f; q[1]=(float)(oy+b*oh)-0.5f; q[2]=0; q[3]=1; q[4]=(float)(r*ow)/OW; q[5]=(float)(b*oh)/OH; } VC(ovb,12,(void*))(ovb); }
+  return SUCCEEDED(VC(d,20,(void*,UINT,UINT,UINT,DWORD,DWORD,DWORD,void**))(d,OW,OH,1,0,21,1,&osd)); } /* A8R8G8B8, managed */
+static void osddraw(int fps,int low,int avg,int worst){ static DWORD cpu0,t0; static BOOL (WINAPI *mem)(HANDLE,MEMC*,DWORD); static int asked; FILETIME a,b,k,u; MEMC m; RECT r; DWORD c,t,lr[2],col; int load=0,x,y,i,j;
   if(!asked){ asked=1; mem=(void*)GetProcAddress(GetModuleHandleA("kernel32.dll"),"K32GetProcessMemoryInfo"); }
   t=GetTickCount(); if(GetProcessTimes(GetCurrentProcess(),&a,&b,&k,&u)){ c=k.dwLowDateTime+u.dwLowDateTime; if(t0&&t>t0)load=(int)((c-cpu0)/1000/(t-t0)); cpu0=c; t0=t; } /* 100 ns units per ms, /1000 = tenths of a core */
   memset(&m,0,sizeof m); m.cb=sizeof m; if(mem)mem(GetCurrentProcess(),&m,sizeof m);
-  SetRect(&r,0,0,OW,OH); FillRect(odc,&r,(HBRUSH)GetStockObject(BLACK_BRUSH));
-  SetTextColor(odc,fps>=60?RGB(110,255,110):fps>=30?RGB(255,220,80):RGB(255,100,90)); osdtext(6,"FPS %d    1%% low %d",fps,low);
-  SetTextColor(odc,RGB(235,235,235)); osdtext(32,"Frame %d.%d ms    max %d.%d ms",avg/10,avg%10,worst/10,worst%10);
-  osdtext(58,"CPU %d.%d cores    RAM %d MB",load/10,load%10,(int)(m.v[1]>>20)); osdtext(84,"%dx%d    FastMath %s",gw,gh,jn?"on":"off"); GdiFlush();
-  if(FAILED(((HRESULT(WINAPI*)(void*,DWORD*,const RECT*,DWORD))(*(void***)osd)[9])(osd,lr,NULL,0)))return;
-  for(y=0;y<OH;y++)memcpy((BYTE*)lr[1]+y*(int)lr[0],obits+y*OW,OW*4);
-  ((HRESULT(WINAPI*)(void*))(*(void***)osd)[10])(osd); }
-static void counter(void *d){ static WORD ring[1000]; static int at,cnt,n,failed; static DWORD last,prev,per,worst; static const POINT to={12,12}; static const RECT all={0,0,OW,OH}; void *bb=NULL; DWORD now,ms; LARGE_INTEGER q;
+  SetRect(&r,0,0,ow,oh); FillRect(odc,&r,(HBRUSH)GetStockObject(BLACK_BRUSH));
+  osdtext(0,"FPS %d",fps); osdtext(1,"  1%% low %d",low); osdtext(2,"   %d.%d ms",avg/10,avg%10); osdtext(3,"  max %d.%d",worst/10,worst%10); osdtext(4,"   CPU %d.%d",load/10,load%10); osdtext(5,"   RAM %d MB",(int)(m.v[1]>>20)); GdiFlush();
+  if(FAILED(VC(osd,16,(void*,UINT,DWORD*,const RECT*,DWORD))(osd,0,lr,&r,0)))return;
+  col=fps>=60?0x6eff6e:fps>=30?0xffdc50:0xff7060; /* colour of the first two columns, the rest is white */
+  for(y=0;y<oh;y++)for(x=0;x<ow;x++){ DWORD v=obits[y*OW+x]&255,e=v,q=x<ocol[2]?col:0xf0f0f0; /* v = how much of the pixel is text, e = the same with a thin dark edge around it */
+    for(j=y-1;j<=y+1;j++)for(i=x-1;i<=x+1;i++)if(i>=0&&j>=0&&i<ow&&j<oh){ DWORD g=(obits[j*OW+i]&255)*3/4; if(g>e)e=g; }
+    v=v*OPACITY/100; e=e*OPACITY/100; ((DWORD*)(lr[1]+(DWORD)y*lr[0]))[x]=e<<24|((q>>16)*v/255)<<16|((q>>8&255)*v/255)<<8|(q&255)*v/255; }
+  VC(osd,17,(void*,UINT))(osd,0); }
+static void osdshow(void *d,void *bb){ static const WORD rs[][2]={{7,0},{8,3},{14,0},{15,0},{19,2},{20,6},{22,1},{27,1},{28,0},{29,0},{52,0},{136,1},{137,0},{151,0},{152,0},{168,15},{171,1}},
+  /* depth, fill, depth write, alpha test, blend ONE and INVSRCALPHA, no culling, blending on, fog, specular, stencil, clipping, lighting, vertex blend, clip planes, colour write, blend add */
+    ts[][2]={{1,2},{2,2},{4,2},{5,2},{11,0},{13,3},{14,3},{16,1},{17,1},{18,0},{24,0},{28,1}}; /* colour and alpha from the texture, no filter */
+  DWORD sb=0; void *rt=NULL,*z=NULL,*vb=bvb; int k,in; UINT st=bstride;
+  if(FAILED(VC(d,57,(void*,DWORD,DWORD*))(d,1,&sb)))return;
+  VC(d,32,(void*,void**))(d,&rt); if(rt!=bb){ VC(d,33,(void*,void**))(d,&z); VC(d,31,(void*,void*,void*))(d,bb,NULL); }
+  VC(d,40,(void*,DWORD*))(d,ovp); for(k=0;k<(int)(sizeof rs/sizeof rs[0]);k++)VC(d,50,(void*,DWORD,DWORD))(d,rs[k][0],rs[k][1]);
+  for(k=0;k<(int)(sizeof ts/sizeof ts[0]);k++)VC(d,63,(void*,DWORD,DWORD,DWORD))(d,0,ts[k][0],ts[k][1]); VC(d,63,(void*,DWORD,DWORD,DWORD))(d,1,1,1); VC(d,63,(void*,DWORD,DWORD,DWORD))(d,1,4,1);
+  VC(d,61,(void*,DWORD,void*))(d,0,osd); VC(d,88,(void*,DWORD))(d,0); VC(d,76,(void*,DWORD))(d,0x104); /* no pixel shader, ready-made screen positions with one texture */
+  in=SUCCEEDED(VC(d,34,(void*))(d)); VC(d,83,(void*,UINT,void*,UINT))(d,0,ovb,24); VC(d,70,(void*,DWORD,UINT,UINT))(d,D3DPT_TRIANGLESTRIP_,0,2); if(in)VC(d,35,(void*))(d);
+  if(rt!=bb)VC(d,31,(void*,void*,void*))(d,rt,z); VC(d,54,(void*,DWORD))(d,sb); VC(d,56,(void*,DWORD))(d,sb); if(rt)VC(rt,2,(void*))(rt); if(z)VC(z,2,(void*))(z); bvb=vb; bstride=st; }
+static void counter(void *d){ static WORD ring[1000]; static int at,cnt,n,failed; static DWORD last,prev,per,worst; static void *dev; void *bb=NULL; DWORD now,ms; LARGE_INTEGER q;
   if(failed)return; if(!per){ QueryPerformanceFrequency(&q); per=q.LowPart/10000; if(!per)per=1; prev=last=qpc(); }
   now=qpc(); ms=(now-prev)/per; prev=now; if(ms>60000)ms=60000; if(ms<5000){ ring[at]=(WORD)ms; at=(at+1)%1000; if(cnt<1000)cnt++; } n++; /* half a second and more is loading or a pause, not a slow frame */ if(ms>worst)worst=ms; /* ms = tenths of a millisecond */
   if(FAILED(((HRESULT(WINAPI*)(void*,UINT,DWORD,void**))(*(void***)d)[16])(d,0,0,&bb))||!bb)return;
-  if(!osd&&!osdinit(d,bb)){ failed=1; lg("ShowFps: picture format not supported\r\n"); }
+  if(dev!=d){ dev=d; osd=NULL; } if(!osd&&!osdinit(d,bb)){ failed=1; lg("ShowFps: cannot draw the counter\r\n"); }
   if(!failed){ DWORD span=(now-last)/per; if(span>=5000){ static WORD top[10]; int i,j,k=cnt/100; DWORD sum=0; if(cnt){ if(k<1)k=1; for(j=0;j<k;j++)top[j]=0; /* the slowest 1% of the last 1000 frames */
       for(i=0;i<cnt;i++)if(ring[i]>top[k-1]){ for(j=k-1;j>0&&top[j-1]<ring[i];j--)top[j]=top[j-1]; top[j]=ring[i]; } for(j=0;j<k;j++)sum+=top[j]; if(!sum)sum=1;
       osddraw((int)((DWORD)n*10000/span),(int)(10000u*(DWORD)k/sum),(int)(span/(DWORD)n),(int)worst); } last=now; n=0; worst=0; }
-    ((HRESULT(WINAPI*)(void*,void*,const RECT*,UINT,void*,const POINT*))(*(void***)d)[28])(d,osd,&all,1,bb,&to); }
+    osdshow(d,bb); }
 #ifdef SHOT
   /* test builds only: saves one frame as E5Shot.bmp */
   { static int f; if(++f==SHOT){ void *sf=NULL; DWORD ds[8],lr[2],w,h,y; char p[MAX_PATH]; HANDLE o; BITMAPFILEHEADER fh; BITMAPINFOHEADER ih; ((HRESULT(WINAPI*)(void*,DWORD*))(*(void***)bb)[8])(bb,ds); w=ds[6]; h=ds[7];
@@ -174,13 +258,8 @@ static void counter(void *d){ static WORD ring[1000]; static int at,cnt,n,failed
 #endif
   ((ULONG(WINAPI*)(void*))(*(void***)bb)[2])(bb); }
 static HRESULT WINAPI hPresent(void *d,const RECT *s,const RECT *t,HWND w,const void *g){ static DWORD last,n,worst,prev; static int once; DWORD now;
-  if(!once){ once=1; speedup(); oldfilter=SetUnhandledExceptionFilter(crashed); } if(showfps)counter(d); if(!fpslog)return rPresent(d,s,t,w,g); now=GetTickCount();
+  if(!once){ once=1; speedup(); oldfilter=SetUnhandledExceptionFilter(crashed); } if(showfps)counter(d); frameno++; if(!fpslog)return rPresent(d,s,t,w,g); now=GetTickCount();
   if(prev&&now-prev>worst)worst=now-prev; prev=now; n++; if(!last)last=now;
-#ifdef PROFILE
-  { HRESULT r; DWORD t0; if(!mainth){ DuplicateHandle(GetCurrentProcess(),GetCurrentThread(),GetCurrentProcess(),&mainth,0,FALSE,DUPLICATE_SAME_ACCESS); CloseHandle(CreateThread(NULL,0,prof,NULL,0,NULL)); }
-  if(now-last>=2000){ int v=(int)(n*1000/(now-last)); slow=v>0&&v<45; lg("fps %d, slowest frame %d ms, waiting in Present %d%%\r\n",v,(int)worst,(int)(inpresent*100/(now-last))); inpresent=0; last=now; n=worst=0; }
-  t0=GetTickCount(); lastp=t0; r=rPresent(d,s,t,w,g); inpresent+=GetTickCount()-t0; return r; }
-#endif
   if(now-last>=2000){ lg("fps %d, slowest frame %d ms\r\n",(int)(n*1000/(now-last)),(int)worst); last=now; n=worst=0; }
   return rPresent(d,s,t,w,g); }
 static HRESULT WINAPI hCreateDev(void *d,UINT a,DWORD t,HWND w,DWORD f,DWORD *pp,void **out){ HRESULT r;
@@ -188,12 +267,13 @@ static HRESULT WINAPI hCreateDev(void *d,UINT a,DWORD t,HWND w,DWORD f,DWORD *pp
   if(pp&&pp[7]&&game){ if(gw){pp[0]=(DWORD)gw;pp[1]=(DWORD)gh;} }
   lg("device: type %d flags 0x%x, %dx%d format %d buffers %d msaa %d swap %d windowed %d depth %d interval 0x%x\r\n",t,f,pp[0],pp[1],pp[2],pp[3],pp[4],pp[5],pp[7],pp[9],pp[12]);
   r=rCreateDev(d,a,t,w,f,pp,out); lg("device result 0x%x\r\n",r);
-  if(SUCCEEDED(r)&&out&&*out)hook(&(*(void***)*out)[15],(void*)hPresent,(void**)&rPresent);
+  if(SUCCEEDED(r)&&out&&*out){ hook(&(*(void***)*out)[15],(void*)hPresent,(void**)&rPresent);
+    if(!otherd3d&&(fastmath>0||(fastmath&&rosetta()))&&GetProcAddress(GetModuleHandleA("ntdll.dll"),"wine_get_version"))smoothon(*out); }
   return r; }
 /* Direct3D8=file.dll in the ini uses another Direct3D 8 library, such as dgVoodoo2, from the game folder */
 static void *WINAPI hD3D(UINT v){ void *d; char n[MAX_PATH],p[MAX_PATH]; HMODULE l; FARPROC f;
   if(opt("Direct3D8","",n,sizeof n)&&lstrlenA(n)+lstrlenA(dir)<MAX_PATH){ lstrcpyA(p,dir); lstrcatA(p,n);
-    l=LoadLibraryA(p); f=l?GetProcAddress(l,"Direct3DCreate8"):NULL; if(f)rD3D=(D3D_t)(void*)f; lg("Direct3D 8 library %s: %s\r\n",n,f?"used":"NOT loaded"); }
+    l=LoadLibraryA(p); f=l?GetProcAddress(l,"Direct3DCreate8"):NULL; if(f){ rD3D=(D3D_t)(void*)f; otherd3d=1; } lg("Direct3D 8 library %s: %s\r\n",n,f?"used":"NOT loaded"); }
   d=rD3D(v); lg("Direct3DCreate8 %s\r\n",d?"ok":"failed"); if(d)hook(&(*(void***)d)[15],(void*)hCreateDev,(void**)&rCreateDev); return d; }
 
 /* ---- set-up ---- */
@@ -218,7 +298,7 @@ BOOL WINAPI DllMain(HINSTANCE self,DWORD why,LPVOID x){ char t[64]; int n; HMODU
   DisableThreadLibraryCalls(self); n=(int)GetModuleFileNameA(self,dir,MAX_PATH); while(n&&dir[n-1]!='\\')n--; dir[n]=0;
   lstrcpyA(ini,dir); lstrcatA(ini,"E5WindowFix.ini"); lstrcpyA(t,"E5WindowFix.log");
   { char p[MAX_PATH]; lstrcpyA(p,dir); lstrcatA(p,t); lf=CreateFileA(p,GENERIC_WRITE,FILE_SHARE_READ,NULL,CREATE_ALWAYS,0,NULL); }
-  lg("E5WindowFix 1.0\r\n");
+  lg("E5WindowFix 1.1\r\n");
   m=GetModuleHandleA(NULL); if(!known(m)){ lg("this E5.exe version is not supported, nothing changed\r\n"); return TRUE; }
   opt("Mode","fullscreen",t,sizeof t); if(!lstrcmpiA(t,"off")){ lg("switched off in the ini\r\n"); return TRUE; }
   wantfull=lstrcmpiA(t,"window")!=0; wantmon=num("Monitor",0); keepaspect=num("KeepAspect",1); confine=num("ConfineMouse",-1); fpslog=num("LogFps",0); showfps=num("ShowFps",0); fastmath=num("FastMath",-1); fastdraw=num("FastDraw",-1);

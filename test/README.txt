@@ -11,3 +11,17 @@ How the speed-up was checked (needs your own copy of E5.exe; nothing of the game
 
 Known differences: numbers below 1e-38 or beyond 3e38 (x87 keeps a wider range), and texture conversion, where the game
 switches x87 to truncation and a colour channel can differ by 1/255.
+
+Added in 1.1
+
+cand.py follows the disassembly, which loses its place after a data table inside the code, so it missed 24 functions that
+use x87. One of them, the ray and triangle test at 564200, matters for speed and was added to src/list-release.txt by hand.
+
+ray.c compares that function, original and translated, on about 490,000 rays per run. Build it as jt.dll, put it with jt.exe
+(from ld.c, see above) and E5.exe in one folder and start "jt.exe <seed>"; the result is in ray-<number>.txt.
+   zig cc -target x86-windows-gnu -shared -O1 -fno-sanitize=all -fno-omit-frame-pointer -Wl,--image-base=0x30000000 ray.c -o jt.dll
+
+pictures.c draws the same random frames twice, the usual way and with "drawing without waiting", and compares the pictures.
+It does not need the game. Start "pictures.exe <seed> <frames>"; eq-<seed>.txt must end with SAME. Built with
+-DFRAMELAG=0, which breaks the rotation of buffers on purpose, it must say DIFFERENT.
+   zig cc -target x86-windows-gnu -O2 -DDllMain=NotMain pictures.c -o pictures.exe -ld3d8 -lgdi32 -luser32
